@@ -8,7 +8,7 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <script type="module">
 import { initializeApp }        from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
-import { getFirestore, collection, addDoc, getDocs, query, orderBy, deleteDoc, doc, writeBatch }
+import { getFirestore, collection, getDocs, query, orderBy, doc, writeBatch }
        from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
 
 const firebaseConfig = {
@@ -27,6 +27,22 @@ const db  = getFirestore(app);
 /* ══════════════════════════════════════════
    CARGA DE EXCEL → FIRESTORE
 ══════════════════════════════════════════ */
+/* Genera un ID único por alerta basado en campos clave */
+function makeAlarmId(r) {
+  const raw = [
+    r['Tipo de alarma']                    || '',
+    r['Número de matrícula']               || '',
+    r['Atribuido a un grupo de vehículos'] || '',
+    r['Código del equipo']                 || '',
+    r['Tiempo de alarma']                  || '',
+    r['Velocidad']                         || ''
+  ].join('|');
+  /* djb2 hash — rápido, sin dependencias */
+  let h = 5381;
+  for (let i = 0; i < raw.length; i++) h = ((h << 5) + h) ^ raw.charCodeAt(i);
+  return 'a' + (h >>> 0).toString(36) + raw.length.toString(36);
+}
+
 window.handleFileUpload = async function(e) {
   const file = e.target.files[0];
   if (!file) return;
@@ -42,32 +58,32 @@ window.handleFileUpload = async function(e) {
 
       if (!rows.length) { setUploadStatus('error', 'El archivo está vacío.'); return; }
 
-      setUploadStatus('subiendo', `Subiendo ${rows.length} registros a Firestore…`);
+      setUploadStatus('leyendo', `Parseando ${rows.length} filas…`);
 
-      /* Parsear y normalizar cada fila */
+      /* 1 ── Parsear y normalizar, generando ID determinístico por fila */
       const registros = rows.map(r => {
         const tiempoRaw = r['Tiempo de alarma'] || '';
         let fecha = '', hora = null, ts = null;
         if (tiempoRaw) {
-          /* Formato: DD/MM/YYYY HH:MM:SS */
           const m = tiempoRaw.toString().match(/(\d{2})\/(\d{2})\/(\d{4})\s+(\d{2}):(\d{2}):(\d{2})/);
           if (m) {
-            fecha = `${m[3]}-${m[2]}-${m[1]}`;           // YYYY-MM-DD
+            fecha = `${m[3]}-${m[2]}-${m[1]}`;
             hora  = parseInt(m[4]);
             ts    = new Date(`${m[3]}-${m[2]}-${m[1]}T${m[4]}:${m[5]}:${m[6]}`).getTime();
           }
         }
         const velRaw = (r['Velocidad'] || '').toString().replace('km/h','').trim();
         return {
-          tipo:      r['Tipo de alarma']                      || '',
-          matricula: parseInt(r['Número de matrícula'])       || 0,
-          estado:    r['Estado de la alarma']                 || '',
-          grupo:     r['Atribuido a un grupo de vehículos']   || '',
-          codigo:    r['Código del equipo']                   || '',
-          velocidad: parseFloat(velRaw)                       || 0,
-          clasificacion: r['Clasificación de las alarmas']    || '',
-          nivel:     r['Nivel de alarma']                     || '',
-          tiempoRaw: tiempoRaw,
+          _id: makeAlarmId(r),
+          tipo:          r['Tipo de alarma']                      || '',
+          matricula:     parseInt(r['Número de matrícula'])       || 0,
+          estado:        r['Estado de la alarma']                 || '',
+          grupo:         r['Atribuido a un grupo de vehículos']   || '',
+          codigo:        r['Código del equipo']                   || '',
+          velocidad:     parseFloat(velRaw)                       || 0,
+          clasificacion: r['Clasificación de las alarmas']        || '',
+          nivel:         r['Nivel de alarma']                     || '',
+          tiempoRaw,
           fecha,
           hora,
           ts,
@@ -75,22 +91,49 @@ window.handleFileUpload = async function(e) {
         };
       });
 
-      /* Borrar colección anterior y subir en lotes de 500 */
-      await clearCollection('alarmas');
+      /* 2 ── Detectar duplicados en el Excel mismo (mismo ID) */
+      const excelMap = new Map();
+      registros.forEach(r => excelMap.set(r._id, r));
+      const uniqDesdeExcel = [...excelMap.values()];
+      const dupExcel = registros.length - uniqDesdeExcel.length;
 
-      const BATCH_SIZE = 500;
-      const colRef = collection(db, 'alarmas');
-      for (let i = 0; i < registros.length; i += BATCH_SIZE) {
-        const batch = writeBatch(db);
-        registros.slice(i, i + BATCH_SIZE).forEach(rec => {
-          batch.set(doc(colRef), rec);
-        });
-        await batch.commit();
-        const pct = Math.min(100, Math.round((i + BATCH_SIZE) / registros.length * 100));
-        setUploadStatus('subiendo', `Subiendo… ${pct}%`);
+      /* 3 ── Leer IDs ya existentes en Firestore */
+      setUploadStatus('leyendo', 'Consultando registros existentes en Firebase…');
+      const colRef     = collection(db, 'alarmas');
+      const snapExist  = await getDocs(colRef);
+      const idsEnFirestore = new Set(snapExist.docs.map(d => d.data()._id).filter(Boolean));
+
+      /* 4 ── Filtrar solo los nuevos */
+      const nuevos = uniqDesdeExcel.filter(r => !idsEnFirestore.has(r._id));
+      const dupFirestore = uniqDesdeExcel.length - nuevos.length;
+
+      if (!nuevos.length) {
+        setUploadStatus('ok',
+          `✓ Sin registros nuevos — ${registros.length} ya existían en Firebase` +
+          (dupExcel ? ` · ${dupExcel} duplicados en el Excel ignorados` : '')
+        );
+        return;
       }
 
-      setUploadStatus('ok', `✓ ${registros.length} alertas cargadas correctamente`);
+      /* 5 ── Subir solo los nuevos en lotes de 400 */
+      const BATCH_SIZE = 400;
+      for (let i = 0; i < nuevos.length; i += BATCH_SIZE) {
+        const batch = writeBatch(db);
+        nuevos.slice(i, i + BATCH_SIZE).forEach(rec => {
+          /* Usamos _id como nombre de documento → garantiza unicidad en Firestore */
+          batch.set(doc(colRef, rec._id), rec);
+        });
+        await batch.commit();
+        const pct = Math.min(100, Math.round((i + BATCH_SIZE) / nuevos.length * 100));
+        setUploadStatus('subiendo',
+          `Subiendo ${nuevos.length} registros nuevos… ${pct}%`);
+      }
+
+      /* 6 ── Resumen final */
+      const partes = [`✓ ${nuevos.length} alertas nuevas cargadas`];
+      if (dupFirestore > 0) partes.push(`${dupFirestore} ya existían en Firebase`);
+      if (dupExcel     > 0) partes.push(`${dupExcel} duplicados en el Excel ignorados`);
+      setUploadStatus('ok', partes.join(' · '));
       await loadAndRender();
 
     } catch (err) {
@@ -99,20 +142,8 @@ window.handleFileUpload = async function(e) {
     }
   };
   reader.readAsBinaryString(file);
-  e.target.value = '';   // permitir re-subir mismo archivo
+  e.target.value = '';
 };
-
-async function clearCollection(name) {
-  const snap = await getDocs(collection(db, name));
-  if (snap.empty) return;
-  const BATCH_SIZE = 500;
-  const docs = snap.docs;
-  for (let i = 0; i < docs.length; i += BATCH_SIZE) {
-    const batch = writeBatch(db);
-    docs.slice(i, i + BATCH_SIZE).forEach(d => batch.delete(d.ref));
-    await batch.commit();
-  }
-}
 
 /* ══════════════════════════════════════════
    LEER FIRESTORE Y CONSTRUIR DATOS

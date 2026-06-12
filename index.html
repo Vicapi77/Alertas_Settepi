@@ -1,0 +1,833 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Dashboard Alarmas – LIPU by TRAXION</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script type="module">
+import { initializeApp }        from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+import { getFirestore, collection, addDoc, getDocs, query, orderBy, deleteDoc, doc, writeBatch }
+       from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+
+const firebaseConfig = {
+  apiKey:            "AIzaSyCsMH4Zggn5XcgHJNai7h-mtmTbAbTLP1o",
+  authDomain:        "dashboard-stellantis-c34d5.firebaseapp.com",
+  projectId:         "dashboard-stellantis-c34d5",
+  storageBucket:     "dashboard-stellantis-c34d5.firebasestorage.app",
+  messagingSenderId: "938441957804",
+  appId:             "1:938441957804:web:c729cea65c7eebe7275a09",
+  measurementId:     "G-PP4NCWDT15"
+};
+
+const app = initializeApp(firebaseConfig);
+const db  = getFirestore(app);
+
+/* ══════════════════════════════════════════
+   CARGA DE EXCEL → FIRESTORE
+══════════════════════════════════════════ */
+window.handleFileUpload = async function(e) {
+  const file = e.target.files[0];
+  if (!file) return;
+
+  setUploadStatus('leyendo', `Leyendo ${file.name}…`);
+
+  const reader = new FileReader();
+  reader.onload = async (ev) => {
+    try {
+      const wb   = XLSX.read(ev.target.result, { type: 'binary' });
+      const ws   = wb.Sheets[wb.SheetNames[0]];
+      const rows = XLSX.utils.sheet_to_json(ws, { defval: '' });
+
+      if (!rows.length) { setUploadStatus('error', 'El archivo está vacío.'); return; }
+
+      setUploadStatus('subiendo', `Subiendo ${rows.length} registros a Firestore…`);
+
+      /* Parsear y normalizar cada fila */
+      const registros = rows.map(r => {
+        const tiempoRaw = r['Tiempo de alarma'] || '';
+        let fecha = '', hora = null, ts = null;
+        if (tiempoRaw) {
+          /* Formato: DD/MM/YYYY HH:MM:SS */
+          const m = tiempoRaw.toString().match(/(\d{2})\/(\d{2})\/(\d{4})\s+(\d{2}):(\d{2}):(\d{2})/);
+          if (m) {
+            fecha = `${m[3]}-${m[2]}-${m[1]}`;           // YYYY-MM-DD
+            hora  = parseInt(m[4]);
+            ts    = new Date(`${m[3]}-${m[2]}-${m[1]}T${m[4]}:${m[5]}:${m[6]}`).getTime();
+          }
+        }
+        const velRaw = (r['Velocidad'] || '').toString().replace('km/h','').trim();
+        return {
+          tipo:      r['Tipo de alarma']                      || '',
+          matricula: parseInt(r['Número de matrícula'])       || 0,
+          estado:    r['Estado de la alarma']                 || '',
+          grupo:     r['Atribuido a un grupo de vehículos']   || '',
+          codigo:    r['Código del equipo']                   || '',
+          velocidad: parseFloat(velRaw)                       || 0,
+          clasificacion: r['Clasificación de las alarmas']    || '',
+          nivel:     r['Nivel de alarma']                     || '',
+          tiempoRaw: tiempoRaw,
+          fecha,
+          hora,
+          ts,
+          cargadoEn: Date.now()
+        };
+      });
+
+      /* Borrar colección anterior y subir en lotes de 500 */
+      await clearCollection('alarmas');
+
+      const BATCH_SIZE = 500;
+      const colRef = collection(db, 'alarmas');
+      for (let i = 0; i < registros.length; i += BATCH_SIZE) {
+        const batch = writeBatch(db);
+        registros.slice(i, i + BATCH_SIZE).forEach(rec => {
+          batch.set(doc(colRef), rec);
+        });
+        await batch.commit();
+        const pct = Math.min(100, Math.round((i + BATCH_SIZE) / registros.length * 100));
+        setUploadStatus('subiendo', `Subiendo… ${pct}%`);
+      }
+
+      setUploadStatus('ok', `✓ ${registros.length} alertas cargadas correctamente`);
+      await loadAndRender();
+
+    } catch (err) {
+      console.error(err);
+      setUploadStatus('error', `Error: ${err.message}`);
+    }
+  };
+  reader.readAsBinaryString(file);
+  e.target.value = '';   // permitir re-subir mismo archivo
+};
+
+async function clearCollection(name) {
+  const snap = await getDocs(collection(db, name));
+  if (snap.empty) return;
+  const BATCH_SIZE = 500;
+  const docs = snap.docs;
+  for (let i = 0; i < docs.length; i += BATCH_SIZE) {
+    const batch = writeBatch(db);
+    docs.slice(i, i + BATCH_SIZE).forEach(d => batch.delete(d.ref));
+    await batch.commit();
+  }
+}
+
+/* ══════════════════════════════════════════
+   LEER FIRESTORE Y CONSTRUIR DATOS
+══════════════════════════════════════════ */
+window.loadAndRender = async function() {
+  setLoadStatus('Cargando datos desde Firebase…');
+  try {
+    const snap = await getDocs(query(collection(db, 'alarmas'), orderBy('ts')));
+    if (snap.empty) {
+      setLoadStatus('No hay datos. Sube un archivo Excel para comenzar.');
+      clearDashboard();
+      return;
+    }
+
+    const rows = snap.docs.map(d => d.data());
+    setLoadStatus('');
+    buildDashboard(rows);
+  } catch (err) {
+    console.error(err);
+    setLoadStatus(`Error al leer Firestore: ${err.message}`);
+  }
+};
+
+/* ══════════════════════════════════════════
+   CONSTRUIR ESTRUCTURA DE DATOS
+══════════════════════════════════════════ */
+function buildDashboard(rows) {
+  /* ── Semanas ── */
+  const semanasMap = {};
+  rows.forEach(r => {
+    if (!r.fecha) return;
+    const d   = new Date(r.fecha + 'T12:00:00');
+    const jan1 = new Date(d.getFullYear(), 0, 1);
+    const week = Math.ceil(((d - jan1) / 86400000 + jan1.getDay() + 1) / 7);
+    const key  = `S${week}-${d.getFullYear()}`;
+    if (!semanasMap[key]) semanasMap[key] = { label: `Semana ${week} (${d.getFullYear()})`, dias: new Set() };
+    semanasMap[key].dias.add(r.fecha);
+  });
+  const SEMANAS = {};
+  Object.entries(semanasMap).sort().forEach(([k, v]) => {
+    SEMANAS[k] = { label: v.label, dias: [...v.dias].sort() };
+  });
+  SEMANAS['todas'] = { label: 'Todas las semanas', dias: [...new Set(rows.map(r => r.fecha).filter(Boolean))].sort() };
+
+  /* ── Días únicos ── */
+  const DIAS_ALL = [...new Set(rows.map(r => r.fecha).filter(Boolean))].sort();
+
+  /* ── Grupos únicos ── */
+  const GRUPOS_ALL = [...new Set(rows.map(r => r.grupo).filter(Boolean))].sort();
+
+  /* Colores por grupo */
+  const PALETTE = ['#1565C0','#9C27B0','#2196F3','#FF9800','#F44336','#00BCD4','#795548','#607D8B'];
+  const GRUPO_COLORS = {};
+  GRUPOS_ALL.forEach((g, i) => { GRUPO_COLORS[g] = PALETTE[i % PALETTE.length]; });
+
+  /* ── Índices ── */
+  function tipoKey(t) {
+    if (t === 'Desaceleración rápida')            return 'D';
+    if (t === 'Haciendo llamadas telefónicas')     return 'L';
+    if (t === 'Fatiga')                            return 'F';
+    return 'O';
+  }
+
+  /* ── Poblar selectores ── */
+  populateSemanas(SEMANAS);
+  populateFechas(DIAS_ALL);
+  populateGrupos(GRUPOS_ALL);
+
+  /* ── Guardar en window para filtros ── */
+  window._DB = { rows, SEMANAS, DIAS_ALL, GRUPOS_ALL, GRUPO_COLORS, tipoKey };
+
+  /* ── Renderizar con filtros actuales ── */
+  applyFilters();
+}
+
+/* ══════════════════════════════════════════
+   POBLAR SELECTORES
+══════════════════════════════════════════ */
+function populateSemanas(SEMANAS) {
+  const sel = document.getElementById('filtroSemana');
+  sel.innerHTML = '';
+  Object.entries(SEMANAS).forEach(([k, v]) => {
+    const o = document.createElement('option');
+    o.value = k; o.textContent = v.label;
+    if (k === 'todas') o.selected = true;
+    sel.appendChild(o);
+  });
+}
+
+function populateFechas(dias) {
+  const sel = document.getElementById('filtroFecha');
+  sel.innerHTML = '<option value="todos">Todos los días</option>';
+  const nombres = ['dom','lun','mar','mié','jue','vie','sáb'];
+  dias.forEach(d => {
+    const o = document.createElement('option');
+    o.value = d;
+    const wd = new Date(d + 'T12:00:00').getDay();
+    o.textContent = `${d.slice(8,10)} ${d.slice(5,7).replace('06','Jun').replace('07','Jul').replace('05','May')} (${nombres[wd]})`;
+    sel.appendChild(o);
+  });
+}
+
+function populateGrupos(grupos) {
+  const sel = document.getElementById('filtroGrupo');
+  sel.innerHTML = '<option value="todos">Todas las flotas</option>';
+  grupos.forEach(g => {
+    const o = document.createElement('option');
+    o.value = g; o.textContent = g;
+    sel.appendChild(o);
+  });
+}
+
+/* ══════════════════════════════════════════
+   APLICAR FILTROS Y RENDERIZAR
+══════════════════════════════════════════ */
+window.applyFilters = function() {
+  if (!window._DB) return;
+  const { rows, SEMANAS, GRUPOS_ALL, GRUPO_COLORS, tipoKey } = window._DB;
+
+  const semana = document.getElementById('filtroSemana').value;
+  const fecha  = document.getElementById('filtroFecha').value;
+  const grupo  = document.getElementById('filtroGrupo').value;
+  const tipo   = document.getElementById('filtroTipo').value;
+  const turno  = document.getElementById('filtroTurno').value;
+
+  const semDias = SEMANAS[semana]?.dias || [];
+
+  /* Filtrar filas */
+  let filtered = rows.filter(r => {
+    if (semana !== 'todas' && !semDias.includes(r.fecha))  return false;
+    if (fecha  !== 'todos' && r.fecha  !== fecha)          return false;
+    if (grupo  !== 'todos' && r.grupo  !== grupo)          return false;
+    if (tipo   !== 'todos' && tipoKey(r.tipo) !== tipo)    return false;
+    if (turno  !== 'todos') {
+      const h = r.hora ?? -1;
+      if (turno === 'matutino'   && !(h >= 5  && h < 13)) return false;
+      if (turno === 'vespertino' && !(h >= 13 && h < 21)) return false;
+      if (turno === 'nocturno'   && !(h >= 21 || h < 5))  return false;
+    }
+    return true;
+  });
+
+  /* Actualizar opciones de fecha según semana */
+  updateFechaOptions(semDias, fecha);
+
+  /* Construir resúmenes */
+  const totalFiltered = filtered.length;
+  const byTipo = { D: 0, L: 0, F: 0, O: 0 };
+  filtered.forEach(r => { byTipo[tipoKey(r.tipo)] = (byTipo[tipoKey(r.tipo)] || 0) + 1; });
+
+  const llamadasAltas = filtered.filter(r => tipoKey(r.tipo) === 'L' && r.velocidad >= 60).length;
+
+  /* KPIs */
+  const dias = [...new Set(filtered.map(r => r.fecha).filter(Boolean))];
+  document.getElementById('kTotal').textContent    = totalFiltered;
+  document.getElementById('kDesac').textContent    = byTipo.D;
+  document.getElementById('kCalls').textContent    = byTipo.L;
+  document.getElementById('kFatiga').textContent   = byTipo.F;
+  document.getElementById('kPeligro').textContent  = llamadasAltas;
+  document.getElementById('kTotalSub').textContent = dias.length + (dias.length === 1 ? ' día' : ' días') + ' de operación';
+  document.getElementById('badgeTotal').textContent = `${totalFiltered} alertas · ${dias.length} días · Alto riesgo`;
+
+  /* Gráficas */
+  renderDiaChart(filtered, tipoKey);
+  renderHoraChart(filtered, tipoKey);
+  renderGrupoChart(filtered, tipoKey, GRUPO_COLORS);
+  renderStackChart(filtered, tipoKey, GRUPO_COLORS);
+  renderVelChart(filtered, tipoKey);
+  renderTabla(filtered, tipoKey, GRUPO_COLORS);
+  renderTopCharts(filtered, tipoKey);
+};
+
+function updateFechaOptions(semDias, currentVal) {
+  const sel = document.getElementById('filtroFecha');
+  Array.from(sel.options).forEach(o => {
+    if (o.value === 'todos') return;
+    const inSem = semDias.length === 0 || semDias.includes(o.value);
+    o.disabled    = !inSem;
+    o.style.color = inSem ? '' : '#ccc';
+  });
+  if (currentVal !== 'todos' && semDias.length > 0 && !semDias.includes(currentVal)) {
+    sel.value = 'todos';
+  }
+}
+
+window.onSemanaChange = function() { applyFilters(); };
+window.resetFiltros   = function() {
+  ['filtroSemana','filtroFecha','filtroGrupo','filtroTipo','filtroTurno']
+    .forEach(id => {
+      const s = document.getElementById(id);
+      s.value = s.options[0].value;
+    });
+  applyFilters();
+};
+
+/* ══════════════════════════════════════════
+   GRÁFICAS
+══════════════════════════════════════════ */
+let CHARTS = {};
+function dc(id) { if (CHARTS[id]) { CHARTS[id].destroy(); delete CHARTS[id]; } }
+
+/* Tendencia diaria */
+function renderDiaChart(rows, tipoKey) {
+  dc('dia');
+  const diasSet = [...new Set(rows.map(r => r.fecha).filter(Boolean))].sort();
+  if (!diasSet.length) return;
+
+  const byDia = {};
+  diasSet.forEach(d => { byDia[d] = { D: 0, L: 0, F: 0 }; });
+  rows.forEach(r => { if (r.fecha && byDia[r.fecha]) byDia[r.fecha][tipoKey(r.tipo)]++; });
+
+  const labels = diasSet.map(d => d.slice(5).replace('-', '/'));
+  const dD = diasSet.map(d => byDia[d].D);
+  const dL = diasSet.map(d => byDia[d].L);
+  const dF = diasSet.map(d => byDia[d].F);
+  const dT = diasSet.map((d, i) => dD[i] + dL[i] + dF[i]);
+
+  CHARTS['dia'] = new Chart(document.getElementById('chartDia'), {
+    type: 'line',
+    data: { labels, datasets: [
+      { label:'Desaceleración', data:dD, borderColor:'#2196F3', backgroundColor:'rgba(33,150,243,.12)', fill:true, tension:.4, pointRadius:6, borderWidth:2.5, pointBackgroundColor:'#fff', pointBorderWidth:2 },
+      { label:'Llamadas',       data:dL, borderColor:'#FF9800', backgroundColor:'rgba(255,152,0,.10)',  fill:true, tension:.4, pointRadius:6, borderWidth:2.5, pointBackgroundColor:'#fff', pointBorderWidth:2 },
+      { label:'Fatiga',         data:dF, borderColor:'#F44336', backgroundColor:'rgba(244,67,54,.10)', fill:true, tension:.4, pointRadius:6, borderWidth:2.5, pointBackgroundColor:'#fff', pointBorderWidth:2 },
+      { label:'Total',          data:dT, borderColor:'#1565C0', backgroundColor:'transparent',          fill:false,tension:.4, pointRadius:6, borderWidth:2,   pointBackgroundColor:'#fff', pointBorderWidth:2, borderDash:[5,4] }
+    ]},
+    options: { responsive:true, maintainAspectRatio:false, plugins:{ legend:{display:false} },
+      scales:{ x:{ticks:{font:{size:11},maxRotation:0},grid:{color:'rgba(0,0,0,.04)'}}, y:{min:0,ticks:{font:{size:10}},grid:{color:'rgba(0,0,0,.05)'}} } }
+  });
+}
+
+/* Tendencia horaria */
+function renderHoraChart(rows, tipoKey) {
+  dc('hora');
+  const byH = {};
+  for (let h = 0; h < 24; h++) byH[h] = { D:0, L:0, F:0 };
+  rows.forEach(r => { if (r.hora != null && byH[r.hora] !== undefined) byH[r.hora][tipoKey(r.tipo)]++; });
+  const horas = Object.keys(byH).map(Number).sort((a,b)=>a-b);
+
+  CHARTS['hora'] = new Chart(document.getElementById('chartHora'), {
+    type: 'line',
+    data: { labels: horas.map(h => h + 'h'), datasets: [
+      { label:'Desaceleración', data:horas.map(h=>byH[h].D), borderColor:'#2196F3', backgroundColor:'rgba(33,150,243,.15)', fill:true, tension:.4, pointRadius:3, borderWidth:2, pointBackgroundColor:'#fff', pointBorderWidth:1.5 },
+      { label:'Llamadas',       data:horas.map(h=>byH[h].L), borderColor:'#FF9800', backgroundColor:'rgba(255,152,0,.12)',  fill:true, tension:.4, pointRadius:3, borderWidth:2, pointBackgroundColor:'#fff', pointBorderWidth:1.5 },
+      { label:'Fatiga',         data:horas.map(h=>byH[h].F), borderColor:'#F44336', backgroundColor:'rgba(244,67,54,.12)', fill:true, tension:.4, pointRadius:3, borderWidth:2, pointBackgroundColor:'#fff', pointBorderWidth:1.5 }
+    ]},
+    options: { responsive:true, maintainAspectRatio:false, plugins:{ legend:{display:false} },
+      scales:{ x:{ticks:{font:{size:9},autoSkip:false,maxRotation:0},grid:{display:false}}, y:{min:0,ticks:{font:{size:10}},grid:{color:'rgba(0,0,0,.05)'}} } }
+  });
+}
+
+/* Dona de grupos */
+function renderGrupoChart(rows, tipoKey, GRUPO_COLORS) {
+  dc('grupo');
+  const byG = {};
+  rows.forEach(r => { byG[r.grupo] = (byG[r.grupo] || 0) + 1; });
+  const grupos = Object.entries(byG).sort((a,b) => b[1]-a[1]);
+  const total  = grupos.reduce((s,[,v]) => s+v, 0) || 1;
+
+  CHARTS['grupo'] = new Chart(document.getElementById('chartGrupo'), {
+    type: 'doughnut',
+    data: { labels: grupos.map(([g])=>g), datasets:[{ data:grupos.map(([,v])=>v), backgroundColor:grupos.map(([g])=>GRUPO_COLORS[g]||'#888'), borderWidth:2, borderColor:'#fff' }] },
+    options: { responsive:true, maintainAspectRatio:false, cutout:'58%', plugins:{
+      legend:{display:false},
+      tooltip:{callbacks:{label: item => { const pct=(item.raw/total*100).toFixed(1); return ` ${item.label}: ${item.raw} (${pct}%)`; }}}
+    }}
+  });
+
+  const tbody = document.getElementById('tbodyGrupo');
+  tbody.innerHTML = grupos.map(([g, v]) => {
+    const pct = (v/total*100).toFixed(1);
+    const color = GRUPO_COLORS[g] || '#888';
+    return `<tr>
+      <td style="font-size:11px;font-weight:600">${g}</td>
+      <td style="text-align:right;font-weight:700">${v}</td>
+      <td><div style="display:flex;align-items:center;gap:8px">
+        <div style="height:8px;border-radius:4px;width:${Math.max(4,Math.round(parseFloat(pct)))}px;background:${color}"></div>
+        <span style="font-size:11px;font-weight:700;color:${color}">${pct}%</span>
+      </div></td>
+    </tr>`;
+  }).join('');
+}
+
+/* Barras apiladas */
+function renderStackChart(rows, tipoKey, GRUPO_COLORS) {
+  dc('stack');
+  const byG = {};
+  rows.forEach(r => {
+    if (!byG[r.grupo]) byG[r.grupo] = { D:0, L:0, F:0 };
+    byG[r.grupo][tipoKey(r.tipo)]++;
+  });
+  const grupos = Object.keys(byG).sort();
+  const labels = grupos.map(g => g.replace(' SALTILLO','').replace(' Powertrain',''));
+
+  CHARTS['stack'] = new Chart(document.getElementById('chartStack'), {
+    type: 'bar',
+    data: { labels, datasets: [
+      { label:'Desaceleración', data:grupos.map(g=>byG[g].D), backgroundColor:'#2196F3' },
+      { label:'Llamadas',       data:grupos.map(g=>byG[g].L), backgroundColor:'#FF9800' },
+      { label:'Fatiga',         data:grupos.map(g=>byG[g].F), backgroundColor:'#F44336' }
+    ]},
+    options: { responsive:true, maintainAspectRatio:false, plugins:{legend:{display:false}},
+      scales:{ x:{stacked:true,ticks:{font:{size:10}},grid:{display:false}}, y:{stacked:true,ticks:{font:{size:10}},grid:{color:'rgba(0,0,0,.05)'}} } }
+  });
+}
+
+/* Velocidad promedio */
+function renderVelChart(rows, tipoKey) {
+  dc('vel');
+  const vels = { D:[], L:[], F:[] };
+  rows.forEach(r => { const k = tipoKey(r.tipo); if (vels[k] && r.velocidad > 0) vels[k].push(r.velocidad); });
+  const avg = k => vels[k].length ? (vels[k].reduce((a,b)=>a+b,0)/vels[k].length).toFixed(1) : 0;
+
+  const llamadasAltasRows = rows
+    .filter(r => tipoKey(r.tipo)==='L' && r.velocidad >= 60)
+    .sort((a,b) => b.velocidad - a.velocidad);
+  const llamadasAltas = llamadasAltasRows.length;
+
+  /* Guardar en window para el modal */
+  window._llamadasAltasRows = llamadasAltasRows;
+
+  CHARTS['vel'] = new Chart(document.getElementById('chartVel'), {
+    type: 'bar',
+    data: { labels:['Desaceleración','Llamadas al volante','Fatiga'], datasets:[{ label:'Vel. prom. (km/h)', data:[avg('D'),avg('L'),avg('F')], backgroundColor:['#2196F3','#FF9800','#F44336'], borderRadius:6 }] },
+    options: { responsive:true, maintainAspectRatio:false, plugins:{legend:{display:false}},
+      scales:{ x:{ticks:{font:{size:11}},grid:{display:false}}, y:{min:0,max:90,ticks:{callback:v=>v+' km/h',font:{size:10}},grid:{color:'rgba(0,0,0,.05)'}} } }
+  });
+
+  const alertEl = document.getElementById('alertaVel');
+  if (llamadasAltas > 0) {
+    alertEl.innerHTML = `⚠ <strong>${llamadasAltas} llamadas detectadas a más de 60 km/h</strong> — riesgo crítico &nbsp;<span style="font-size:10px;opacity:.7">Ver detalle →</span>`;
+    alertEl.style.color      = '#e53935';
+    alertEl.style.background = '#fce4ec';
+    alertEl.style.cursor     = 'pointer';
+    alertEl.style.borderLeft = '3px solid #e53935';
+    alertEl.onclick          = () => openLlamadasModal();
+  } else {
+    alertEl.innerHTML        = '✓ Sin llamadas de alto riesgo en el período seleccionado';
+    alertEl.style.color      = '#2e7d32';
+    alertEl.style.background = '#e8f5e9';
+    alertEl.style.cursor     = 'default';
+    alertEl.style.borderLeft = '3px solid #2e7d32';
+    alertEl.onclick          = null;
+  }
+}
+
+/* ══════════════════════════════════════════
+   MODAL: LLAMADAS > 60 km/h
+══════════════════════════════════════════ */
+window.openLlamadasModal = function() {
+  const rows = window._llamadasAltasRows || [];
+
+  const tbody = rows.map((r, i) => {
+    const velColor = r.velocidad >= 70 ? '#b71c1c' : '#E65100';
+    const fecha    = r.fecha    || r.tiempoRaw?.slice(0,10) || '—';
+    const hora     = r.hora != null ? r.hora + ':00' : '—';
+    return `<tr>
+      <td style="color:#999;font-size:11px">${i+1}</td>
+      <td><strong>${r.matricula}</strong></td>
+      <td style="font-size:11px">${r.grupo}</td>
+      <td>${fecha}</td>
+      <td>${hora}</td>
+      <td style="font-weight:700;color:${velColor};font-size:13px">${r.velocidad} km/h</td>
+      <td style="font-size:10px;color:#777;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${r.tiempoRaw || '—'}</td>
+    </tr>`;
+  }).join('');
+
+  document.getElementById('modalTableBody').innerHTML =
+    tbody || '<tr><td colspan="7" style="text-align:center;color:#999;padding:16px">Sin registros</td></tr>';
+
+  document.getElementById('modalCount').textContent  = rows.length;
+  document.getElementById('modalOverlay').style.display = 'flex';
+};
+
+window.closeLlamadasModal = function() {
+  document.getElementById('modalOverlay').style.display = 'none';
+};
+
+/* Cerrar con Escape */
+document.addEventListener('keydown', e => { if (e.key === 'Escape') window.closeLlamadasModal(); });
+
+/* Tabla matrículas */
+function renderTabla(rows, tipoKey, GRUPO_COLORS) {
+  const byM = {};
+  rows.forEach(r => {
+    const k = r.matricula;
+    if (!byM[k]) byM[k] = { m:k, g:r.grupo, D:0, L:0, F:0, vels:[] };
+    byM[k][tipoKey(r.tipo)]++;
+    if (r.velocidad > 0) byM[k].vels.push(r.velocidad);
+  });
+  const mat = Object.values(byM)
+    .map(m => ({ ...m, total: m.D+m.L+m.F, vel: m.vels.length ? m.vels.reduce((a,b)=>a+b,0)/m.vels.length : 0 }))
+    .sort((a,b) => b.total-a.total)
+    .slice(0, 15);
+
+  const maxTot = mat[0]?.total || 1;
+  document.getElementById('tbodyMatriculas').innerHTML = mat.map((r, i) => {
+    const dom    = r.D>=r.L&&r.D>=r.F ? 'desac' : r.L>=r.F ? 'calls' : 'fatiga';
+    const dlabel = { desac:'Desaceleración', calls:'Llamadas', fatiga:'Fatiga' };
+    const isCrit = r.F>20 || (r.L>15 && r.vel>55);
+    const pct    = Math.round(r.total/maxTot*100);
+    return `<tr class="${isCrit?'alert-row':''}">
+      <td style="color:#999;font-size:11px">${i+1}</td>
+      <td><strong>${r.m}</strong></td>
+      <td style="font-size:11px">${r.g}</td>
+      <td><div style="display:flex;align-items:center;gap:8px"><strong>${r.total}</strong>
+        <div style="height:6px;border-radius:3px;background:#e0e0e0;width:80px;overflow:hidden">
+          <div style="height:100%;border-radius:3px;width:${pct}%;background:${isCrit?'#F44336':'#1565C0'}"></div>
+        </div></div></td>
+      <td>${r.D>0?`<span class="bt bd">${r.D}</span>`:'-'}</td>
+      <td>${r.L>0?`<span class="bt bl">${r.L}</span>`:'-'}</td>
+      <td>${r.F>0?`<span class="bt bf">${r.F}</span>`:'-'}</td>
+      <td>${r.vel.toFixed(1)} km/h</td>
+      <td><span class="bt b${dom.slice(0,2)}">${dlabel[dom]}</span></td>
+    </tr>`;
+  }).join('');
+}
+
+/* Rankings fatiga/llamadas */
+function renderTopCharts(rows, tipoKey) {
+  dc('fatiga'); dc('llamadas');
+
+  const fatRows  = rows.filter(r => tipoKey(r.tipo) === 'F');
+  const callRows = rows.filter(r => tipoKey(r.tipo) === 'L');
+
+  function topN(arr, n) {
+    const cnt = {};
+    arr.forEach(r => { cnt[r.matricula] = (cnt[r.matricula]||0)+1; });
+    return Object.entries(cnt).sort((a,b)=>b[1]-a[1]).slice(0,n);
+  }
+
+  const topF = topN(fatRows, 5);
+  const topL = topN(callRows, 5);
+
+  CHARTS['fatiga'] = new Chart(document.getElementById('chartFatiga'), {
+    type:'bar', data:{ labels:topF.map(([m])=>m), datasets:[{label:'Fatiga',data:topF.map(([,v])=>v),backgroundColor:'#F44336',borderRadius:4}] },
+    options:{ indexAxis:'y', responsive:true, maintainAspectRatio:false, plugins:{legend:{display:false}}, scales:{x:{ticks:{font:{size:10}}},y:{ticks:{font:{size:10}}}} }
+  });
+
+  CHARTS['llamadas'] = new Chart(document.getElementById('chartLlamadas'), {
+    type:'bar', data:{ labels:topL.map(([m])=>m), datasets:[{label:'Llamadas',data:topL.map(([,v])=>v),backgroundColor:'#FF9800',borderRadius:4}] },
+    options:{ indexAxis:'y', responsive:true, maintainAspectRatio:false, plugins:{legend:{display:false}}, scales:{x:{ticks:{font:{size:10}}},y:{ticks:{font:{size:10}}}} }
+  });
+}
+
+/* ══════════════════════════════════════════
+   UI HELPERS
+══════════════════════════════════════════ */
+function setUploadStatus(type, msg) {
+  const el = document.getElementById('uploadStatus');
+  el.textContent = msg;
+  el.className   = 'upload-status ' + type;
+}
+
+function setLoadStatus(msg) {
+  document.getElementById('loadStatus').textContent = msg;
+  document.getElementById('loadStatus').style.display = msg ? 'block' : 'none';
+}
+
+function clearDashboard() {
+  ['chartDia','chartHora','chartGrupo','chartStack','chartVel','chartFatiga','chartLlamadas']
+    .forEach(id => { const c = document.getElementById(id); if(c){ const ctx=c.getContext('2d'); ctx.clearRect(0,0,c.width,c.height); } });
+  document.getElementById('tbodyMatriculas').innerHTML = '<tr><td colspan="9" style="text-align:center;color:#999;padding:20px">Sin datos</td></tr>';
+  document.getElementById('tbodyGrupo').innerHTML = '';
+}
+
+/* ══════════════════════════════════════════
+   INIT
+══════════════════════════════════════════ */
+document.addEventListener('DOMContentLoaded', () => { loadAndRender(); });
+
+</script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:'Segoe UI',sans-serif;background:#f0f2f5;color:#1a1a2e;font-size:14px}
+.header{background:#1565C0;color:#fff;padding:14px 24px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+.header .subtitle{font-size:12px;opacity:.8;margin-top:2px}
+.badge{background:rgba(255,255,255,.2);border-radius:4px;padding:4px 10px;font-size:11px;white-space:nowrap}
+.toolbar{background:#fff;padding:10px 24px;border-bottom:1px solid #e0e0e0;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.upload-btn{display:inline-flex;align-items:center;gap:6px;background:#1565C0;color:#fff;border:none;border-radius:6px;padding:7px 14px;font-size:13px;font-weight:600;cursor:pointer;white-space:nowrap}
+.upload-btn:hover{background:#0d47a1}
+.upload-btn input{display:none}
+.upload-status{font-size:12px;padding:4px 10px;border-radius:5px;display:inline-block}
+.upload-status.leyendo,.upload-status.subiendo{background:#e3f2fd;color:#1565C0}
+.upload-status.ok{background:#e8f5e9;color:#1b5e20}
+.upload-status.error{background:#fce4ec;color:#b71c1c}
+.upload-status:empty{display:none}
+#loadStatus{font-size:13px;color:#777;background:#fff;padding:16px 24px;border-radius:8px;margin:16px 24px;text-align:center;display:none}
+.filters{background:#fff;padding:10px 24px;border-bottom:1px solid #e8e8e8;display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+.filters label{font-size:12px;color:#666;font-weight:600}
+.filters select{border:1px solid #ddd;border-radius:6px;padding:6px 10px;font-size:13px;background:#fff;color:#1a1a2e;cursor:pointer}
+.filters select:focus{outline:none;border-color:#1565C0}
+.filter-sep{width:1px;height:26px;background:#e0e0e0}
+.main{padding:20px 24px;max-width:1500px;margin:0 auto}
+.kpi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:12px;margin-bottom:20px}
+.kpi{background:#fff;border-radius:10px;padding:16px;border-left:4px solid #ccc;box-shadow:0 1px 4px rgba(0,0,0,.06)}
+.kpi.total{border-left-color:#1565C0}.kpi.desac{border-left-color:#2196F3}
+.kpi.calls{border-left-color:#FF9800}.kpi.fatiga{border-left-color:#F44336}
+.kpi.flota{border-left-color:#9C27B0}
+.kpi-label{font-size:11px;color:#888;text-transform:uppercase;letter-spacing:.5px;margin-bottom:6px}
+.kpi-value{font-size:28px;font-weight:700;line-height:1}
+.kpi-sub{font-size:11px;color:#999;margin-top:4px}
+.kpi.total .kpi-value{color:#1565C0}.kpi.desac .kpi-value{color:#2196F3}
+.kpi.calls .kpi-value{color:#FF9800}.kpi.fatiga .kpi-value{color:#F44336}
+.kpi.flota .kpi-value{color:#9C27B0}
+.charts-row{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:16px}
+.charts-row-3{display:grid;grid-template-columns:2fr 1fr;gap:16px;margin-bottom:16px}
+.card{background:#fff;border-radius:10px;padding:18px;box-shadow:0 1px 4px rgba(0,0,0,.06)}
+.card-title{font-size:13px;font-weight:600;color:#444;margin-bottom:14px;display:flex;align-items:center;gap:8px}
+.card-title .dot{width:8px;height:8px;border-radius:50%;display:inline-block;flex-shrink:0}
+.legend{display:flex;flex-wrap:wrap;gap:12px;margin-top:10px;font-size:11px;color:#666}
+.legend-item{display:flex;align-items:center;gap:5px}
+.legend-dot{width:10px;height:10px;border-radius:2px;flex-shrink:0}
+.sec{font-size:11px;font-weight:700;color:#1565C0;text-transform:uppercase;letter-spacing:1px;margin:20px 0 10px;border-left:3px solid #1565C0;padding-left:8px}
+.table-wrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:12px}
+th{background:#f8f9fa;color:#555;font-weight:600;padding:8px 10px;text-align:left;border-bottom:2px solid #e8e8e8;white-space:nowrap}
+td{padding:7px 10px;border-bottom:1px solid #f0f0f0;color:#333}
+tr:hover td{background:#f0f6ff}
+.bt{display:inline-block;padding:2px 8px;border-radius:10px;font-size:10px;font-weight:600;white-space:nowrap}
+.bd,.bde{background:#e3f2fd;color:#1565C0}
+.bl,.bca{background:#fff3e0;color:#E65100}
+.bf,.bfa{background:#fce4ec;color:#b71c1c}
+.alert-row td{color:#c62828!important;background:#fff5f5}
+.vel-alert{font-size:11px;padding:8px 12px;border-radius:6px;margin-top:10px;transition:opacity .15s}
+.vel-alert:hover{opacity:.85}
+#modalOverlay{display:none;position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:1000;align-items:center;justify-content:center;padding:20px}
+.modal-box{background:#fff;border-radius:12px;width:100%;max-width:780px;max-height:85vh;display:flex;flex-direction:column;box-shadow:0 8px 32px rgba(0,0,0,.18)}
+.modal-header{padding:16px 20px;border-bottom:1px solid #f0f0f0;display:flex;align-items:center;justify-content:space-between;flex-shrink:0}
+.modal-header h2{font-size:15px;font-weight:600;color:#1a1a2e;display:flex;align-items:center;gap:8px}
+.modal-badge{background:#fce4ec;color:#b71c1c;font-size:12px;font-weight:700;padding:3px 10px;border-radius:10px}
+.modal-close{background:none;border:none;font-size:20px;color:#999;cursor:pointer;line-height:1;padding:2px 6px;border-radius:4px}
+.modal-close:hover{background:#f5f5f5;color:#333}
+.modal-body{overflow-y:auto;padding:0}
+.modal-foot{padding:12px 20px;border-top:1px solid #f0f0f0;font-size:11px;color:#999;flex-shrink:0;display:flex;justify-content:space-between;align-items:center}
+.modal-body table{width:100%;border-collapse:collapse;font-size:12px}
+.modal-body th{background:#fff8f8;color:#555;font-weight:600;padding:9px 12px;text-align:left;border-bottom:2px solid #fce4ec;white-space:nowrap;position:sticky;top:0;z-index:1}
+.modal-body td{padding:7px 12px;border-bottom:1px solid #f8f8f8;color:#333}
+.modal-body tr:hover td{background:#fff5f5}
+@media(max-width:900px){.charts-row,.charts-row-3{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+
+<div class="header">
+  <div>
+    <div style="font-size:18px;font-weight:600">🚍 Dashboard Alarmas de Conducción</div>
+    <div class="subtitle">Settepi Saltillo · Datos en tiempo real desde Firebase</div>
+  </div>
+  <div class="badge" id="badgeTotal">Cargando…</div>
+</div>
+
+<!-- BARRA DE CARGA -->
+<div class="toolbar">
+  <label class="upload-btn">
+    📂 Cargar Excel de alarmas
+    <input type="file" accept=".xlsx,.xls" onchange="handleFileUpload(event)">
+  </label>
+  <span id="uploadStatus" class="upload-status"></span>
+  <div style="flex:1"></div>
+  <button onclick="loadAndRender()" style="background:#e3f2fd;border:1px solid #1565C0;color:#1565C0;padding:6px 12px;border-radius:6px;cursor:pointer;font-size:12px">🔄 Actualizar datos</button>
+</div>
+
+<!-- FILTROS -->
+<div class="filters">
+  <label>Semana:</label>
+  <select id="filtroSemana" onchange="onSemanaChange()">
+    <option value="todas">Todas las semanas</option>
+  </select>
+  <div class="filter-sep"></div>
+  <label>Fecha:</label>
+  <select id="filtroFecha" onchange="applyFilters()">
+    <option value="todos">Todos los días</option>
+  </select>
+  <div class="filter-sep"></div>
+  <label>Flota:</label>
+  <select id="filtroGrupo" onchange="applyFilters()">
+    <option value="todos">Todas las flotas</option>
+  </select>
+  <label>Tipo:</label>
+  <select id="filtroTipo" onchange="applyFilters()">
+    <option value="todos">Todos</option>
+    <option value="D">Desaceleración rápida</option>
+    <option value="L">Llamadas al volante</option>
+    <option value="F">Fatiga</option>
+  </select>
+  <label>Turno:</label>
+  <select id="filtroTurno" onchange="applyFilters()">
+    <option value="todos">Todo el día</option>
+    <option value="matutino">Matutino (5–13h)</option>
+    <option value="vespertino">Vespertino (13–21h)</option>
+    <option value="nocturno">Nocturno (21–5h)</option>
+  </select>
+  <button onclick="resetFiltros()" style="background:#f5f5f5;border:1px solid #ddd;color:#555;padding:6px 12px;border-radius:6px;cursor:pointer;font-size:12px">↺ Reset</button>
+</div>
+
+<div id="loadStatus">Conectando con Firebase…</div>
+
+<div class="main">
+  <!-- KPIs -->
+  <div class="kpi-grid">
+    <div class="kpi total"><div class="kpi-label">Total alertas</div><div class="kpi-value" id="kTotal">—</div><div class="kpi-sub" id="kTotalSub">—</div></div>
+    <div class="kpi desac"><div class="kpi-label">Desaceleración</div><div class="kpi-value" id="kDesac">—</div><div class="kpi-sub">Manejo brusco</div></div>
+    <div class="kpi calls"><div class="kpi-label">Llamadas al volante</div><div class="kpi-value" id="kCalls">—</div><div class="kpi-sub">Manejo inseguro</div></div>
+    <div class="kpi fatiga"><div class="kpi-label">Fatiga</div><div class="kpi-value" id="kFatiga">—</div><div class="kpi-sub">Avg vel: 55 km/h</div></div>
+    <div class="kpi flota"><div class="kpi-label">Llamadas &gt;60 km/h</div><div class="kpi-value" id="kPeligro">—</div><div class="kpi-sub">Riesgo crítico</div></div>
+  </div>
+
+  <!-- Tendencias -->
+  <div class="sec">Tendencias</div>
+  <div class="card" style="margin-bottom:16px">
+    <div class="card-title"><span class="dot" style="background:#1565C0"></span>Tendencia diaria de alertas por tipo</div>
+    <div style="position:relative;height:220px"><canvas id="chartDia" role="img" aria-label="Tendencia diaria"></canvas></div>
+    <div class="legend">
+      <div class="legend-item"><div class="legend-dot" style="background:#2196F3"></div>Desaceleración</div>
+      <div class="legend-item"><div class="legend-dot" style="background:#FF9800"></div>Llamadas</div>
+      <div class="legend-item"><div class="legend-dot" style="background:#F44336"></div>Fatiga</div>
+      <div class="legend-item"><div class="legend-dot" style="background:#1565C0;opacity:.6"></div>Total</div>
+    </div>
+  </div>
+
+  <div class="charts-row-3">
+    <div class="card">
+      <div class="card-title"><span class="dot" style="background:#2196F3"></span>Tendencia horaria de alertas</div>
+      <div style="position:relative;height:240px"><canvas id="chartHora" role="img" aria-label="Tendencia horaria"></canvas></div>
+      <div class="legend">
+        <div class="legend-item"><div class="legend-dot" style="background:#2196F3"></div>Desaceleración</div>
+        <div class="legend-item"><div class="legend-dot" style="background:#FF9800"></div>Llamadas</div>
+        <div class="legend-item"><div class="legend-dot" style="background:#F44336"></div>Fatiga</div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span class="dot" style="background:#9C27B0"></span>Alertas totales por flota</div>
+      <div style="position:relative;height:180px"><canvas id="chartGrupo" role="img" aria-label="Alertas por flota"></canvas></div>
+      <table style="margin-top:12px;font-size:11px;width:100%">
+        <thead><tr><th style="font-size:10px">Flota</th><th style="font-size:10px;text-align:right">Eventos</th><th style="font-size:10px">% total</th></tr></thead>
+        <tbody id="tbodyGrupo"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- Análisis por flota -->
+  <div class="sec">Análisis por flota y velocidad</div>
+  <div class="charts-row">
+    <div class="card">
+      <div class="card-title"><span class="dot" style="background:#FF9800"></span>Composición de alertas por flota</div>
+      <div style="position:relative;height:260px"><canvas id="chartStack" role="img" aria-label="Composición por flota"></canvas></div>
+      <div class="legend">
+        <div class="legend-item"><div class="legend-dot" style="background:#2196F3"></div>Desaceleración</div>
+        <div class="legend-item"><div class="legend-dot" style="background:#FF9800"></div>Llamadas</div>
+        <div class="legend-item"><div class="legend-dot" style="background:#F44336"></div>Fatiga</div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span class="dot" style="background:#F44336"></span>Velocidad promedio al momento de la alerta</div>
+      <div style="position:relative;height:200px"><canvas id="chartVel" role="img" aria-label="Velocidad promedio"></canvas></div>
+      <div id="alertaVel" class="vel-alert"></div>
+    </div>
+  </div>
+
+  <!-- Matrículas -->
+  <div class="sec">Detalle por matrícula</div>
+  <div class="card" style="margin-bottom:16px">
+    <div class="card-title"><span class="dot" style="background:#1565C0"></span>Matrículas con más alertas (top 15)</div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr>
+          <th>#</th><th>Matrícula</th><th>Flota</th><th>Total</th>
+          <th>Desaceleración</th><th>Llamadas</th><th>Fatiga</th>
+          <th>Vel. prom.</th><th>Tipo dominante</th>
+        </tr></thead>
+        <tbody id="tbodyMatriculas"><tr><td colspan="9" style="text-align:center;color:#999;padding:20px">Cargando…</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="charts-row">
+    <div class="card">
+      <div class="card-title"><span class="dot" style="background:#F44336"></span>Fatiga: matrículas críticas</div>
+      <div style="position:relative;height:220px"><canvas id="chartFatiga" role="img" aria-label="Top fatiga"></canvas></div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span class="dot" style="background:#FF9800"></span>Llamadas: matrículas críticas</div>
+      <div style="position:relative;height:220px"><canvas id="chartLlamadas" role="img" aria-label="Top llamadas"></canvas></div>
+    </div>
+  </div>
+</div>
+
+
+<!-- ══ MODAL: LLAMADAS > 60 km/h ══ -->
+<div id="modalOverlay" onclick="if(event.target===this) closeLlamadasModal()">
+  <div class="modal-box">
+    <div class="modal-header">
+      <h2>
+        🚨 Llamadas al volante a más de 60 km/h
+        &nbsp;<span class="modal-badge" id="modalCount">0</span>
+      </h2>
+      <button class="modal-close" onclick="closeLlamadasModal()" title="Cerrar">✕</button>
+    </div>
+    <div class="modal-body">
+      <table>
+        <thead>
+          <tr>
+            <th>#</th><th>Matrícula</th><th>Flota</th>
+            <th>Fecha</th><th>Hora</th><th>Velocidad</th><th>Timestamp</th>
+          </tr>
+        </thead>
+        <tbody id="modalTableBody"></tbody>
+      </table>
+    </div>
+    <div class="modal-foot">
+      <span>Ordenado por velocidad descendente · Solo llamadas ≥ 60 km/h</span>
+      <span style="color:#b71c1c;font-weight:600">⚠ Riesgo crítico de accidente</span>
+    </div>
+  </div>
+</div>
+
+</body>
+</html>
